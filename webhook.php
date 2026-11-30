@@ -33,7 +33,6 @@ define('NO_DEBUG_DISPLAY', true);
 require(__DIR__ . '/../../../config.php');
 
 use paygw_orboni\api;
-use paygw_orboni\api_exception;
 use paygw_orboni\checkout;
 use paygw_orboni\purchases;
 use paygw_orboni\signature;
@@ -104,10 +103,11 @@ if ($row === null || !in_array($sessionid, $row->sessions, true) || $config === 
 }
 
 try {
-    $session = (new api($config->secretkey))->get_session($sessionid);
-} catch (api_exception $e) {
+    $api = new api($config->secretkey);
+    $taken = (new sync())->read_locked((int) $row->id, $api, $sessionid, $type, (string) ($event['id'] ?? ''));
+} catch (\Throwable $e) {
     checkout::log(sprintf(
-        'Webhook %s, purchase %d: could not read session %s back: %s',
+        'Webhook %s, purchase %d: could not read session %s back or apply it: %s',
         $type,
         $row->id,
         $sessionid,
@@ -115,8 +115,6 @@ try {
     ));
     paygw_orboni_webhook_answer(503, 'retry_later');
 }
-
-$taken = (new sync())->apply_locked((int) $row->id, $session, $type, (string) ($event['id'] ?? ''));
 if ($taken === null) {
     paygw_orboni_webhook_answer(503, 'busy');
 }

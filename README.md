@@ -26,6 +26,8 @@ The webhook is recommended but not required. Without it, a payment is still reco
 
 - The learner presses **Select payment type**, chooses **Crypto (USDT, USDC, BTC, ETH and more)** and goes to Orboni's payment page. Pressing it again while the page is open opens the same page.
 - Paid in full and confirmed on the chain: Moodle records the payment and delivers the purchase (the learner is enrolled), as with any gateway.
+- Paid, but Moodle could not deliver it (another plugin failed, the database was full): site administrators are told once, and it is tried again for two weeks, by Orboni's webhook while Orboni sends it again, when the learner comes back, and about every hour by the scheduled task. The payment is recorded once, and the learner is not asked to pay again.
+- A paid purchase is read back for two days, so money that leaves the chain after delivery is noticed even if its webhook is lost.
 - A payment on its way or part paid: the learner is told so when they come back, with the way back to the payment page. Nothing is delivered yet.
 - Held for your review in the Orboni dashboard, a page that ran out part paid, a price raised after the learner was sent to pay, money that left the chain after delivery, a second payment for the same purchase: nothing more is done by itself, and Moodle's site administrators get a notification (**An Orboni payment that needs you**, in their notification preferences) with a link to the purchase.
 - The payment page ran out unpaid, or the learner left it through its back link: the purchase is closed. The next press of the button starts a new one. A payment that still arrives for a closed page is recorded and delivered.

@@ -25,8 +25,8 @@
 defined('MOODLE_INTERNAL') || die();
 
 $plugin->component = 'paygw_orboni';
-$plugin->version = 2026112202;
-$plugin->release = '1.0.2';
+$plugin->version = 2026112900;
+$plugin->release = '1.0.3';
 $plugin->requires = 2024100700; // Moodle 4.5.
 $plugin->supported = [405, 503];
 $plugin->maturity = MATURITY_STABLE;

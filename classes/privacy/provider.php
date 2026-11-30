@@ -53,6 +53,7 @@ class provider implements
             'status' => 'privacy:metadata:paygw_orboni:status',
             'history' => 'privacy:metadata:paygw_orboni:history',
             'timecreated' => 'privacy:metadata:paygw_orboni:timecreated',
+            'paidat' => 'privacy:metadata:paygw_orboni:paidat',
         ], 'privacy:metadata:paygw_orboni');
 
         $collection->add_external_location_link('orboni', [
@@ -212,6 +213,7 @@ class provider implements
             'status' => $row->status,
             'sessionid' => $row->sessionid,
             'timecreated' => transform::datetime((int) $row->timecreated),
+            'paidat' => (int) $row->paidat > 0 ? transform::datetime((int) $row->paidat) : '',
             'history' => array_map(static function ($line) {
                 return transform::datetime((int) $line[0]) . ' ' . $line[1];
             }, is_array($history) ? $history : []),

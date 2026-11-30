@@ -52,7 +52,7 @@ $PAGE->set_pagelayout('standard');
 $PAGE->set_title(get_string('returnheading', 'paygw_orboni'));
 $PAGE->set_heading(get_string('returnheading', 'paygw_orboni'));
 
-$type = in_array($standing, ['closed', 'closedpartly', 'review'], true)
+$type = in_array($standing, ['closed', 'closedpartly', 'review', 'undelivered'], true)
     ? \core\output\notification::NOTIFY_WARNING
     : \core\output\notification::NOTIFY_INFO;
 

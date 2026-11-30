@@ -35,6 +35,18 @@ class purchases {
     /** @var int Days a purchase still waiting is read back by the scheduled task; the webhook still reaches it after */
     public const WATCHED_DAYS = 14;
 
+    /** @var int Days a paid purchase is read back, so money that leaves the chain is seen even when its webhook is lost */
+    public const REVERSIBLE_DAYS = 2;
+
+    /** @var int Not delivered yet */
+    public const UNDELIVERED = 0;
+
+    /** @var int Delivered */
+    public const DELIVERED = 1;
+
+    /** @var int Paid, but could not be delivered: the administrators were told, and it is tried again */
+    public const FAILED = 2;
+
     /** @var int Webhook event ids remembered per purchase, so a retry or a replay adds nothing twice */
     public const EVENTS_KEPT = 30;
 
@@ -127,9 +139,10 @@ class purchases {
     }
 
     /**
-     * Purchases waiting with a session to read back: not read for a while,
-     * or whose page has run out since it was last read; for two weeks after
-     * they were made.
+     * Purchases with a session to read back: those waiting, not read for a
+     * while or whose page has run out since, for two weeks after they were
+     * made; those paid and not delivered yet, for two weeks after they were
+     * paid; and the other paid ones, for two days.
      *
      * @param int $recheck Seconds between two reads of one purchase
      * @param int $limit How many
@@ -141,9 +154,19 @@ class purchases {
         $now = time();
         $rows = $DB->get_records_select(
             self::TABLE,
-            "status = 'pending' AND sessionid <> '' AND timecreated > :since"
-                . " AND (checkedat < :due OR (expiresat > 0 AND expiresat < :now AND checkedat < expiresat))",
-            ['since' => $now - self::WATCHED_DAYS * DAYSECS, 'due' => $now - $recheck, 'now' => $now],
+            "(status = 'pending' AND sessionid <> '' AND timecreated > :since"
+                . " AND (checkedat < :due OR (expiresat > 0 AND expiresat < :now AND checkedat < expiresat)))"
+                . " OR (paidsession <> '' AND checkedat < :paiddue"
+                . " AND (paidat > :reversible OR (delivered <> :delivered AND paidat > :watched)))",
+            [
+                'since' => $now - self::WATCHED_DAYS * DAYSECS,
+                'due' => $now - $recheck,
+                'now' => $now,
+                'paiddue' => $now - $recheck,
+                'reversible' => $now - self::REVERSIBLE_DAYS * DAYSECS,
+                'delivered' => self::DELIVERED,
+                'watched' => $now - self::WATCHED_DAYS * DAYSECS,
+            ],
             'checkedat ASC, id ASC',
             'id',
             0,

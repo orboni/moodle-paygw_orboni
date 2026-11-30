@@ -150,6 +150,11 @@ class checkout {
         $id = (int) $row->id;
         $api = new api($config->secretkey);
 
+        // Paid, but not delivered yet: never asked to pay again, whatever it costs now.
+        if ($row->paidsession !== '') {
+            return ['url' => self::return_url($row, 'return')->out(false)];
+        }
+
         // The button pressed again for the same price: the page still open is
         // reused, unless it has run out or is about to.
         if ($row->sessionid !== '' && (int) $row->amount === $amount && $row->currency === $currency) {
@@ -260,10 +265,9 @@ class checkout {
         $config = self::config((int) $row->accountid);
         if ($config !== null && $config->secretkey !== '' && $row->status !== 'paid' && $row->sessionid !== '') {
             try {
-                $session = (new api($config->secretkey))->get_session($row->sessionid);
-                (new sync())->apply_locked($id, $session);
-            } catch (api_exception $e) {
-                self::log(sprintf('Purchase %d: could not read session %s: %s', $id, $row->sessionid, $e->getMessage()));
+                (new sync())->read_locked($id, new api($config->secretkey));
+            } catch (\Throwable $e) {
+                self::log(sprintf('Purchase %d: could not read it back or apply it: %s', $id, $e->getMessage()));
             }
         }
 
@@ -272,7 +276,9 @@ class checkout {
 
     /**
      * Reads back the purchases still waiting, in case a webhook was lost, and
-     * closes those whose page ran out unpaid.
+     * closes those whose page ran out unpaid; tries again those paid and not
+     * delivered, and finds payments that left the chain. One purchase that
+     * fails does not stop the others.
      *
      * @return int How many were read
      */
@@ -294,17 +300,14 @@ class checkout {
             $apis[$row->accountid] = $apis[$row->accountid] ?? new api($config->secretkey);
 
             try {
-                $session = $apis[$row->accountid]->get_session($row->sessionid);
-            } catch (api_exception $e) {
+                $sync->read_locked($id, $apis[$row->accountid]);
+            } catch (\Throwable $e) {
                 self::log(sprintf(
-                    'Purchase %d: the scheduled task could not read session %s: %s',
+                    'Purchase %d: the scheduled task could not read it back or apply it: %s',
                     $id,
-                    $row->sessionid,
                     $e->getMessage()
                 ));
-                continue;
             }
-            $sync->apply_locked($id, $session);
         }
 
         return $read;
@@ -313,8 +316,9 @@ class checkout {
     /**
      * Where the payment stands, as last read: paid, processing (on the chain),
      * partly (part paid, the page still open), held (for the site's review),
-     * review (paid, but less than the item costs now), closedpartly (ran out
-     * part paid), closed (ran out or left unpaid) or open.
+     * review (paid, but less than the item costs now), undelivered (paid, not
+     * delivered yet), closedpartly (ran out part paid), closed (ran out or
+     * left unpaid) or open.
      *
      * @param \stdClass $row The purchase
      * @return string
@@ -322,6 +326,9 @@ class checkout {
     public static function standing(\stdClass $row): string {
         if ($row->status === 'paid') {
             return 'paid';
+        }
+        if ($row->paidsession !== '') {
+            return 'undelivered';
         }
         $parts = explode(':', (string) $row->seen);
         $status = $parts[1] ?? '';

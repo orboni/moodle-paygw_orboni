@@ -21,11 +21,16 @@ use core_payment\helper as payment_helper;
 /**
  * An Orboni checkout session, read back, onto its purchase. The one place a
  * purchase changes for a payment: the webhook, the buyer's return and the
- * scheduled task all come here with the session as Orboni shows it now, so
- * the purchase follows the payment whatever arrives first, twice or out of order.
+ * scheduled task all come here, and the session is read under the purchase's
+ * lock, so the purchase follows the payment whatever arrives first, twice or
+ * out of order, and nothing older is applied over something newer.
+ *
+ * A webhook's event counts as taken only once everything it asks is done:
+ * when something fails, Orboni sends it again, and the scheduled task reads
+ * the purchase back too.
  *
  * - complete + paid → Moodle's payment record and the item delivered (for a
- *   course: the enrolment), once;
+ *   course: the enrolment), each once; what fails is tried again;
  * - on its way (processing), short of the amount (partially_paid) or held for
  *   the site's review (held) → a line in the purchase's history;
  * - expired with nothing paid → the purchase closed, if it is still its
@@ -53,16 +58,18 @@ class sync {
     ];
 
     /**
-     * apply() under a lock, with the purchase read fresh: the webhook and the
-     * buyer's return can land in the same second.
+     * Reads a session back and applies it, under the purchase's lock: the
+     * webhook and the buyer's return can land in the same second.
      *
      * @param int $id The purchase
-     * @param array $session The checkout session as Orboni shows it now
+     * @param api $api Orboni, with the payment account's key
+     * @param string $sessionid The session a webhook is about; without one, the session that paid, or else the current one
      * @param string $event The webhook's type, when a webhook brought it
      * @param string $eventid The webhook's id
-     * @return bool|null true applied, false an event already taken (or no such purchase), null the purchase is busy
+     * @return bool|null true applied, false an event already taken (or nothing to read), null the purchase is busy
+     * @throws \Throwable The session could not be read, or not everything could be done: try again later
      */
-    public function apply_locked(int $id, array $session, string $event = '', string $eventid = ''): ?bool {
+    public function read_locked(int $id, api $api, string $sessionid = '', string $event = '', string $eventid = ''): ?bool {
         $factory = \core\lock\lock_config::get_lock_factory('paygw_orboni');
         $lock = $factory->get_lock('purchase_' . $id, 5);
         if (!$lock) {
@@ -71,19 +78,28 @@ class sync {
 
         try {
             $row = purchases::get($id);
+            if ($row === null || ($eventid !== '' && in_array($eventid, $row->events, true))) {
+                return false;
+            }
+            if ($sessionid === '') {
+                $sessionid = $row->paidsession !== '' ? $row->paidsession : $row->sessionid;
+            }
+            if ($sessionid === '') {
+                return false;
+            }
+            $session = $api->get_session($sessionid);
+
+            // Read again: the button may have been pressed meanwhile (a newer session).
+            $row = purchases::get($id);
             if ($row === null) {
                 return false;
             }
-            if ($eventid !== '') {
-                if (in_array($eventid, $row->events, true)) {
-                    return false;
-                }
-                $events = $row->events;
-                $events[] = $eventid;
-                purchases::save($id, ['events' => array_slice($events, -purchases::EVENTS_KEPT)]);
-            }
-
             $this->apply($row, $session, $event);
+
+            if ($eventid !== '') {
+                $row->events[] = $eventid;
+                purchases::save($id, ['events' => array_slice($row->events, -purchases::EVENTS_KEPT)]);
+            }
 
             return true;
         } finally {
@@ -132,6 +148,10 @@ class sync {
         $paidhere = $status === 'complete' && $payment === 'paid';
 
         if ($row->paidsession !== '') {
+            if ($row->paidsession === $sessionid && $paidhere && (int) $row->delivered !== purchases::DELIVERED) {
+                // Taken before, but not delivered yet: it goes on from there.
+                $this->deliver($row, $session);
+            }
             $this->after_paid($row, $session, $event, $paidhere, $seen);
 
             return;
@@ -140,14 +160,25 @@ class sync {
         if ($row->seen === $seen) {
             return;
         }
-        purchases::save($id, ['seen' => $seen]);
-
         if ($paidhere) {
-            $this->complete($row, $session);
+            $this->complete($row, $session, $seen);
 
             return;
         }
+        $this->unpaid($row, $session, $status, $payment);
+        purchases::save($id, ['seen' => $seen]);
+    }
 
+    /**
+     * A session of a purchase nothing has paid yet, itself not paid in full.
+     *
+     * @param \stdClass $row The purchase
+     * @param array $session The checkout session
+     * @param string $status Its status
+     * @param string $payment Its payment status
+     */
+    private function unpaid(\stdClass $row, array $session, string $status, string $payment): void {
+        $id = (int) $row->id;
         switch ($payment) {
             case 'processing':
                 purchases::note($id, 'noteprocessing');
@@ -177,19 +208,24 @@ class sync {
         }
 
         // A newer session (the buyer pressed the button again) still counts.
-        if ($status === 'expired' && $payment === 'unpaid' && $row->sessionid === $sessionid && $row->status === 'pending') {
+        if (
+            $status === 'expired' && $payment === 'unpaid'
+                && $row->sessionid === (string) $session['id'] && $row->status === 'pending'
+        ) {
             purchases::save($id, ['status' => 'expired']);
             purchases::note($id, 'noteexpired');
         }
     }
 
     /**
-     * Paid in full: Moodle's payment record, then the item delivered.
+     * Paid in full: taken, then delivered. It is taken first, so that nothing
+     * asks the buyer to pay again while the delivery is tried.
      *
      * @param \stdClass $row The purchase
      * @param array $session The checkout session
+     * @param string $seen session:status:payment_status
      */
-    private function complete(\stdClass $row, array $session): void {
+    private function complete(\stdClass $row, array $session, string $seen): void {
         $id = (int) $row->id;
         $asked = (int) ($session['amount_total'] ?? 0);
         $askedin = strtoupper((string) ($session['currency'] ?? ''));
@@ -208,39 +244,85 @@ class sync {
             $a = (object) ['paid' => currencies::format($asked, $askedin), 'due' => currencies::format($due, $currency)];
             purchases::note($id, 'notepricechanged', $a);
             $this->tell($row, 'attentionpricechanged', $a);
+            purchases::save($id, ['seen' => $seen]);
 
             return;
         }
 
-        purchases::save($id, ['paidsession' => (string) $session['id']]);
+        // Paid again after its payment was reversed: it was delivered the first time.
+        $delivered = (int) $row->delivered === purchases::DELIVERED;
+        purchases::save($id, [
+            'paidsession' => (string) $session['id'],
+            'paidat' => time(),
+            'seen' => $seen,
+            'status' => $delivered ? 'paid' : 'pending',
+        ]);
         purchases::note($id, 'notepaid', $this->paid_line($session));
-
-        if (!empty($row->paymentid)) {
-            // Paid again after its payment was reversed: it was delivered the first time.
-            purchases::save($id, ['status' => 'paid']);
-
-            return;
+        if (!$delivered) {
+            $this->deliver($row, $session);
         }
+    }
 
+    /**
+     * A purchase taken as paid: Moodle's payment record, made once, then the
+     * item delivered. What fails is tried again by the webhook, the buyer's
+     * return and the scheduled task; the administrators are told once.
+     *
+     * @param \stdClass $row The purchase
+     * @param array $session The checkout session that paid it
+     * @throws \Throwable It could not be delivered
+     */
+    private function deliver(\stdClass $row, array $session): void {
+        global $DB;
+
+        $id = (int) $row->id;
+        $currency = strtoupper((string) $session['currency']);
         try {
-            $paymentid = payment_helper::save_payment(
-                (int) $row->accountid,
-                $row->component,
-                $row->paymentarea,
-                (int) $row->itemid,
-                (int) $row->userid,
-                currencies::major($asked, $askedin),
-                $askedin,
-                'orboni'
-            );
-            purchases::save($id, ['status' => 'paid', 'paymentid' => $paymentid]);
-            payment_helper::deliver_order($row->component, $row->paymentarea, (int) $row->itemid, $paymentid, (int) $row->userid);
-            purchases::note($id, 'notedelivered');
+            $paymentid = (int) $row->paymentid;
+            if ($paymentid === 0) {
+                // The record and its id on the purchase together: a second try never makes another.
+                $transaction = $DB->start_delegated_transaction();
+                $paymentid = (int) payment_helper::save_payment(
+                    (int) $row->accountid,
+                    $row->component,
+                    $row->paymentarea,
+                    (int) $row->itemid,
+                    (int) $row->userid,
+                    currencies::major((int) $session['amount_total'], $currency),
+                    $currency,
+                    'orboni'
+                );
+                purchases::save($id, ['paymentid' => $paymentid]);
+                $transaction->allow_commit();
+            }
+            if (
+                !payment_helper::deliver_order(
+                    $row->component,
+                    $row->paymentarea,
+                    (int) $row->itemid,
+                    $paymentid,
+                    (int) $row->userid
+                )
+            ) {
+                throw new \moodle_exception('errornotdelivered', 'paygw_orboni');
+            }
         } catch (\Throwable $e) {
+            // Whatever was left open goes first, or what is written below would go with it.
+            if ($DB->is_transaction_started()) {
+                $DB->force_transaction_rollback();
+            }
             checkout::log(sprintf('Purchase %d: paid, but could not be delivered: %s', $id, $e->getMessage()));
-            purchases::note($id, 'notenotdelivered', $e->getMessage());
-            $this->tell($row, 'attentionnotdelivered', $e->getMessage());
+            if ((int) $row->delivered !== purchases::FAILED) {
+                purchases::note($id, 'notenotdelivered', $e->getMessage());
+                $this->tell($row, 'attentionnotdelivered', $e->getMessage());
+                purchases::save($id, ['delivered' => purchases::FAILED]);
+            }
+
+            throw $e;
         }
+
+        purchases::save($id, ['status' => 'paid', 'delivered' => purchases::DELIVERED]);
+        purchases::note($id, 'notedelivered');
     }
 
     /**
@@ -257,13 +339,21 @@ class sync {
         $sessionid = (string) $session['id'];
 
         if ($row->paidsession === $sessionid) {
-            if ($event === self::REVERSED && !$paidhere) {
-                // Not paid any more: the session paid in full again marks it paid again.
-                purchases::save($id, ['paidsession' => '', 'seen' => $seen, 'status' => 'pending']);
+            // Its webhook may have been lost: the session says it too.
+            $reversed = $event === self::REVERSED || (string) ($session['review_reason'] ?? '') === 'reversed';
+            if ($reversed && !$paidhere) {
+                checkout::log(sprintf('Purchase %d: payment reversed on session %s.', $id, $sessionid));
                 $received = currencies::money($session, 'amount_received');
                 purchases::note($id, 'notereversed', $received);
                 $this->tell($row, 'attentionreversed', $received);
-                checkout::log(sprintf('Purchase %d: payment reversed on session %s.', $id, $sessionid));
+                // Not paid any more: this session, read back as the current one, marks it paid again.
+                purchases::save($id, [
+                    'paidsession' => '',
+                    'paidat' => 0,
+                    'sessionid' => $sessionid,
+                    'seen' => $seen,
+                    'status' => 'pending',
+                ]);
             } else if ($event === self::EXTRA) {
                 purchases::note($id, 'noteextra', currencies::money($session, 'amount_received'));
             }
@@ -273,10 +363,10 @@ class sync {
 
         // Another of the purchase's sessions paid too: the buyer paid twice.
         if ($paidhere && $row->seen !== $seen) {
-            purchases::save($id, ['seen' => $seen]);
             $a = (object) ['session' => $sessionid, 'amount' => currencies::money($session, 'amount_received')];
             purchases::note($id, 'notepaidtwice', $a);
             $this->tell($row, 'attentionpaidtwice', $a);
+            purchases::save($id, ['seen' => $seen]);
         }
     }
 
